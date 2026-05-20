@@ -477,9 +477,8 @@ namespace zabbrev
                     Console.Error.WriteLine("Compression level            : maximum (n1 = {0:##,#}, n2 = {1:##,#})", numberOfPasses,numberOfDeepPasses);
                 }
                 Console.Error.WriteLine();
-                Console.Error.WriteLine("Progress                               Time (s) Mem (MB)");
-                Console.Error.WriteLine("--------                               -------- --------");
-                Console.Error.Write("Reading file...".PadRight(40));
+
+                // Error checking
                 if (!System.IO.Directory.Exists(gameDirectory))
                 {
                     Console.Error.WriteLine("ERROR: Can't find specified directory.");
@@ -498,6 +497,26 @@ namespace zabbrev
                     Console.Error.WriteLine("ERROR: Can't find txd-file.");
                     return;
                 }
+                bool gametextRaw = false;
+                if (inform6StyleText && !useTxd && System.IO.File.Exists(System.IO.Path.Combine(gameDirectory, "gametext.txt")))
+                {
+                    System.IO.StreamReader reader = new(System.IO.Path.Combine(gameDirectory, "gametext.txt"), TextEncoding);
+
+                    // Read first line and check if "$TRANSCRIPT_FORMAT=1" was used.
+                    string line = reader.ReadLine();
+                    if (!line.StartsWith("I: "))
+                    {
+                        Console.Error.WriteLine("WARNING: Compiling 'gametext.txt' with '$TRANSCRIPT_FORMAT=1' will produce much better result.");
+                        gametextRaw = true;
+                    }
+
+                    reader.Close();
+                }
+
+                Console.Error.WriteLine();
+                Console.Error.WriteLine("Progress                               Time (s) Mem (MB)");
+                Console.Error.WriteLine("--------                               -------- --------");
+                Console.Error.Write("Reading file...".PadRight(40));
 
                 if (inform6StyleText && !useTxd)
                 {
@@ -533,6 +552,7 @@ namespace zabbrev
                         }
 
                         System.IO.StreamReader reader = new(System.IO.Path.Combine(gameDirectory, "gametext.txt"), TextEncoding);
+
                         string line = null;
                         int objectNumber = 0;
                         do
@@ -540,6 +560,8 @@ namespace zabbrev
                             line = reader.ReadLine();
                             if (line is not null)
                             {
+                                if (gametextRaw) line = string.Concat("G: ", line);     // If gametext is raw, handle every line as a high string
+
                                 if (string.IsNullOrEmpty(line.Trim())) continue;
                                 if ("GVLOSHW".Contains(line[0]))
                                 {
