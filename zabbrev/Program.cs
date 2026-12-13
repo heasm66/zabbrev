@@ -32,6 +32,8 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
+
 
 // TODO:
 //   * Optimization for pass 2, use suffix array?
@@ -71,6 +73,7 @@ using System.Threading;
 //                   Only iterate over viable patterns in RescoreOptimalParse
 //                   Cache total frequencies and total line bytes to avoid recalculation
 //                   Save snapshot of line's activeAbbrevIndices to avoid recalculation
+//                   Multi-threading for RescoreOptimalParse
 //                 Bug: Crash on very small files (The Dragon and the Troll)
 //                 Visual Studio 2026, NET10
 
@@ -86,7 +89,7 @@ namespace zabbrev
         public const int NUMBER_OF_PASSES_DEFAULT = 10000;
         public const int NUMBER_OF_DEEP_PASSES_DEFAULT = 1000;
         public const int CUTOFF_LONG_PATTERN = 20;
-
+        public const int PARALLEL_LINE_THRESHOLD = 256;         // Threshold when to use parallel processing of lines. If number of lines is less than this, process sequentially.   
         private static readonly string defaultA0 = "abcdefghijklmnopqrstuvwxyz";
         private static readonly string defaultA1 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
         private static readonly string defaultA2 = "0123456789.,!?_#'/\\-:()"; // 3 slots are reserved for an escape char, newline and doublequote
@@ -120,10 +123,13 @@ namespace zabbrev
         private static int cachedTotalLineBytes = 0;
         private static int cachedAbbrevListCount = -1;
         private static readonly List<int> snapshotLines = new(256);
+        private static int[] cachedAbbrevLengths = [];
 
 #if STOPWATCH
         private static bool stopwatches = false;
         private static int callCount = 0;
+        private static int callMulti = 0;
+        private static int callSingle = 0;
 #endif
 
 #if STOPWATCH
@@ -132,6 +138,8 @@ namespace zabbrev
         private static readonly Stopwatch sw3 = new();
         private static readonly Stopwatch sw4 = new();
         private static readonly Stopwatch sw5 = new();
+        private static readonly Stopwatch sw6 = new();
+        private static readonly Stopwatch sw7 = new();
 #endif
         public static void Main(string[] args)
         {
@@ -151,9 +159,6 @@ namespace zabbrev
             catch { 
                 // Do nothing, continue
             }
-
-
-            
 
             // Get date of build in format "1st January 2025"
             buildDateTimeLocal = GetBuildDateUtc(Assembly.GetExecutingAssembly()).ToLocalTime();
@@ -448,7 +453,11 @@ namespace zabbrev
                 sw3.Reset();
                 sw4.Reset();
                 sw5.Reset();
+                sw6.Reset();
+                sw7.Reset();
                 callCount = 0;
+                callMulti = 0;
+                callSingle = 0;
 #endif
                 // Set CultureInfo for this thread
                 CultureInfo ci = CultureInfo.CreateSpecificCulture("");  // InvariantCulture
@@ -1008,45 +1017,38 @@ namespace zabbrev
 
                 swPart = Stopwatch.StartNew();
                 Console.Error.Write("Extracting viable patterns...".PadRight(40));
+                var spanLookup = patternDictionary.GetAlternateLookup<ReadOnlySpan<char>>();
                 int lcpLength = lcp.Length - 2;
-                for (int i = SuffixArray.Count(lcp, 0, 1); i <= lcpLength; i++) // The iteration kan skip all suffixes that start with the seperator
+                for (int i = SuffixArray.Count(lcp, 0, 1); i <= lcpLength; i++)
                 {
-                    if (lcp[i + 1] > 0) // patterns with lcp=0 have a frequency of 1 and can be discarded
+                    if (lcp[i + 1] > 0)
                     {
-                        int start = 1;
-                        if (i > 0)
-                        {
-                            start = lcp[i];
-                        }
-                        if (start < 1)
-                        {
-                            start = 1;
-                        }
+                        int start = i > 0 ? lcp[i] : 1;
+                        if (start < 1) start = 1;
                         int lcpTemp = lcp[i + 1];
+
                         for (int j = start; j <= lcpTemp; j++)
                         {
-                            string sKey = gsaString.Substring(sa[i], j);
-                            if (!sKey.Contains('\v') && !sKey.Contains('@'))
+                            ReadOnlySpan<char> keySpan = gsaString.AsSpan(sa[i], j);
+                            if (!keySpan.Contains('\v') && !keySpan.Contains('@') && !spanLookup.ContainsKey(keySpan))
                             {
-                                int cost = ZstringCost(sKey);
-                                int freq = SuffixArray.Count(lcp, i, sKey.Length);
-                                if (freq > 1 && (freq * (cost - 2)) - ((cost + 2) / 3) * 3 > 0) // Same formula as in PatternData.Score
+                                int cost = ZstringCost(keySpan);
+                                int freq = SuffixArray.Count(lcp, i, j);
+                                if (freq > 1 && (freq * (cost - 2)) - ((cost + 2) / 3) * 3 > 0)
                                 {
-                                    if (!patternDictionary.ContainsKey(sKey))
+                                    string sKey = keySpan.ToString();
+                                    patternDictionary[sKey] = new PatternData
                                     {
-                                        // New potential pattern, add it to dictionary
-                                        patternDictionary[sKey] = new PatternData
-                                        {
-                                            Cost = cost,
-                                            Frequency = freq,
-                                            Key = sKey
-                                        };
-                                    }
+                                        Cost = cost,
+                                        Frequency = freq,
+                                        Key = sKey
+                                    };
                                 }
                             }
                         }
                     }
                 }
+
                 if (gameTextList.Count == 0)
                 {
                     Console.Error.WriteLine("ERROR: No data to index.");
@@ -1278,8 +1280,9 @@ namespace zabbrev
 
                             if (compressionLevel > 2 && passes < numberOfDeepPasses)
                             {
-
                                 //    ' Maximum (-x3)
+                                runnerup.UpdateOccurrences(gameTextList, false);
+
                                 if (!OutputRedirected && passes % (numberOfPasses / 100.0) == 0)
                                 {
                                     if (printDebug)
@@ -1318,17 +1321,24 @@ namespace zabbrev
                                     ReplaceAbbrevInLines(gameTextList, bestIndex, bestCandidateList[bestIndex], runnerup);
                                     bestCandidateList[bestIndex] = runnerup;
                                 }
+                                else
+                                {
+                                    runnerup.Occurrences = null;
+                                    runnerup.MatchedLines = null;
+                                }
 
                             }
                             else
                             {
 
                                 // Normal (-x2)
+                                bool wasReplaced = false;
                                 int listCount = bestCandidateList.Count;
                                 for (var i = 0; i < listCount; i++)
                                 {
                                     if (runnerup.Key.Contains(bestCandidateList[i].Key) || bestCandidateList[i].Key.Contains(runnerup.Key))
                                     {
+                                        runnerup.UpdateOccurrences(gameTextList, false);
                                         PatternData tempCandidate = bestCandidateList[i];
                                         bestCandidateList[i] = runnerup;
                                         ReplaceAbbrevInLines(gameTextList, i, tempCandidate, runnerup);
@@ -1338,6 +1348,7 @@ namespace zabbrev
                                         {
                                             snapshotLines.Clear();
                                             previousTotalBytes = latestTotalBytes;
+                                            wasReplaced = true;
                                             if (printDebug)
                                                 Console.Error.WriteLine("Replacing " + FormatAbbreviation(tempCandidate.Key) + " with " + FormatAbbreviation(runnerup.Key) + ", saving " + deltaSavings.ToString() + " bytes, pass = " + passes.ToString());
                                             break; // Replaced, no need to check for more
@@ -1348,6 +1359,11 @@ namespace zabbrev
                                             RollbackTest(gameTextList, i, runnerup, tempCandidate);
                                         }
                                     }
+                                }
+                                if (!wasReplaced)
+                                {
+                                    runnerup.Occurrences = null;
+                                    runnerup.MatchedLines = null;
                                 }
 
                             }
@@ -1694,13 +1710,13 @@ namespace zabbrev
                 {
                     Console.Error.WriteLine();
                     Console.Error.WriteLine("Total elapsed time:                                   {0,7:0.000} s", swTotal.ElapsedMilliseconds / 1000.0);
-                    Console.Error.WriteLine("Stopwatch 1, RescoreOptimalParse:                     {0,7:0.000} s, {1:##,0} calls", sw1.ElapsedMilliseconds / 1000.0, callCount);
+                    Console.Error.WriteLine("Stopwatch 1, RescoreOptimalParse:                     {0,7:0.000} s,          {1,7:##,0} calls", sw1.ElapsedMilliseconds / 1000.0, callCount);
                     Console.Error.WriteLine("Stopwatch 2:    Prepare variables:                    {0,7:0.000} s, {1,6:0.00}%", sw2.ElapsedMilliseconds / 1000.0, (10000 * sw2.ElapsedMilliseconds / sw1.ElapsedMilliseconds)/100.0);
-                    Console.Error.WriteLine("Stopwatch 3:    Find possible abbreviation locations: {0,7:0.000} s, {1,6:0.00}%", sw3.ElapsedMilliseconds / 1000.0, (10000 * sw3.ElapsedMilliseconds / sw1.ElapsedMilliseconds)/100.0);
-                    Console.Error.WriteLine("Stopwatch 4:    Find optimal parse:                   {0,7:0.000} s, {1,6:0.00}%", sw4.ElapsedMilliseconds / 1000.0, (10000 * sw4.ElapsedMilliseconds / sw1.ElapsedMilliseconds)/100.0);
+                    Console.Error.WriteLine("Stopwatch 3:    Find optimal parse (multi)            {0,7:0.000} s, {1,6:0.00}%, {2,7:##,0} calls", sw3.ElapsedMilliseconds / 1000.0, (10000 * sw3.ElapsedMilliseconds / sw1.ElapsedMilliseconds)/100.0,callMulti);
+                    Console.Error.WriteLine("Stopwatch 4:    Find optimal parse (single)           {0,7:0.000} s, {1,6:0.00}%, {2,7:##,0} calls", sw4.ElapsedMilliseconds / 1000.0, (10000 * sw4.ElapsedMilliseconds / sw1.ElapsedMilliseconds)/100.0,callSingle);
                     Console.Error.WriteLine("Stopwatch 5:    Update frequencies:                   {0,7:0.000} s, {1,6:0.00}%", sw5.ElapsedMilliseconds / 1000.0, (10000 * sw5.ElapsedMilliseconds / sw1.ElapsedMilliseconds)/100.0);
-                    Console.Error.WriteLine("                Other:                                {0,7:0.000} s, {1,6:0.00}%", (sw1.ElapsedMilliseconds - (sw2.ElapsedMilliseconds + sw3.ElapsedMilliseconds + sw4.ElapsedMilliseconds + sw5.ElapsedMilliseconds)) / 1000.0,
-                                                                                                                                (10000 * (sw1.ElapsedMilliseconds - (sw2.ElapsedMilliseconds + sw3.ElapsedMilliseconds + sw4.ElapsedMilliseconds + sw5.ElapsedMilliseconds)) / sw1.ElapsedMilliseconds)/100.0);
+                    Console.Error.WriteLine("Stopwatch 6: ReplaceAbbrevInLines:                    {0,7:0.000} s", sw6.ElapsedMilliseconds / 1000.0);
+                    Console.Error.WriteLine("Stopwatch 7: RollbackTest:                            {0,7:0.000} s", sw7.ElapsedMilliseconds / 1000.0);
                 }
 #endif
             }
@@ -1788,27 +1804,32 @@ namespace zabbrev
                         possibleFlat = newPossibleFlat;
                         possibleStride = newStride;
                     }
-                    possibleFlat[position * possibleStride + count] = packedAbbrev;
-                    possibleCounts[position] = (byte)(count + 1);
+                    Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(possibleFlat), position * possibleStride + count) = packedAbbrev;
+                    Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(possibleCounts), position) = (byte)(count + 1);
                 }
             }
 
             public void RemoveAbbrevFromFlat(List<int> positions, int slotIndex)
             {
+                ref long flatBase = ref MemoryMarshal.GetArrayDataReference(possibleFlat);
+                ref byte countBase = ref MemoryMarshal.GetArrayDataReference(possibleCounts);
+                int stride = possibleStride;
                 int countPos = positions.Count;
+
                 for (int p = 0; p < countPos; p++)
                 {
                     int position = positions[p];
-                    int count = possibleCounts[position];
-                    int baseOffset = position * possibleStride;
+                    int count = Unsafe.Add(ref countBase, position);
+                    ref long slotPtr = ref Unsafe.Add(ref flatBase, position * stride);
+
                     for (int i = 0; i < count; i++)
                     {
                         // Bit 16..31 contains abbrevNo (slotIndex)
-                        if ((int)((possibleFlat[baseOffset + i] >> 16) & 0xFFFF) == slotIndex)
+                        if ((int)((Unsafe.Add(ref slotPtr, i) >> 16) & 0xFFFF) == slotIndex)
                         {
                             count--;
-                            possibleFlat[baseOffset + i] = possibleFlat[baseOffset + count];
-                            possibleCounts[position] = (byte)count;
+                            Unsafe.Add(ref slotPtr, i) = Unsafe.Add(ref slotPtr, count);
+                            Unsafe.Add(ref countBase, position) = (byte)count;
                             break;
                         }
                     }
@@ -1906,6 +1927,7 @@ namespace zabbrev
                     List<int> lines = [];
                     ReadOnlySpan<char> keySpan = this.Key.AsSpan();
                     int keyLen = keySpan.Length;
+
                     for (int row = 0; row < gameTextList.Count; row++)
                     {
                         ReadOnlySpan<char> textSpan = gameTextList[row].textAsCharArray;
@@ -1933,6 +1955,14 @@ namespace zabbrev
         }
 
         private static int ZstringCost(string sText)
+        {
+            int iCost = 0;
+            for (int i = 0; i < sText.Length; i++)
+                iCost += ZcharCost(sText[i]);
+            return iCost;
+        }
+
+        private static int ZstringCost(ReadOnlySpan<char> sText)
         {
             int iCost = 0;
             for (int i = 0; i < sText.Length; i++)
@@ -1971,31 +2001,30 @@ namespace zabbrev
             // Clear frequency from abbrevs and init occurences of this abbreviation if it's not done yet.
             // Also, move values to local variables (stored on stack or in register) to speed up access when 
             // not following object references. This can also contribute to loop hoisting (moving test of
-            // conditions outside of loop) and avoid boundary checks.
+            // conditions outside of loop) and avoid boundary checks. Lastly, use cached arrays to avoid dynamic allocation and GC pressure.
 #if STOPWATCH
             if (stopwatches) sw2.Start();
-            // Optimization info: ~4.4% of total time here
+            // Optimization info: ~11.8% of total time here
 #endif
             int abbreviationsCount = abbreviations.Count;
-            Span<int> abbrevLengths = stackalloc int[abbreviationsCount];
-            Span<int> abbrevCosts = stackalloc int[abbreviationsCount];
-            if (cachedTotalFrequencies.Length < abbreviationsCount) cachedTotalFrequencies = new int[abbreviationsCount + 16];
-
-            for (int i = 0; i < abbreviationsCount; i++)
-            {
-                PatternData abbreviation = abbreviations[i];
-                abbreviation.Length = abbreviation.Key.Length; // Init abbreviation length
-                abbreviation.UpdateOccurrences(gameText, false);
-                abbrevLengths[i] = abbreviation.Length;
-                abbrevCosts[i] = abbreviation.Cost;
-            }
-
             int gameTextCount = gameText.Count;
             bool fullRecalc = dirtyPatterns is null || dirtyPatterns.Length == 0 || cachedAbbrevListCount != abbreviationsCount;
-            cachedAbbrevListCount = abbreviationsCount;
+
+            if (cachedAbbrevLengths.Length < abbreviationsCount) cachedAbbrevLengths = new int[abbreviationsCount + 16];
+            if (cachedTotalFrequencies.Length < abbreviationsCount) cachedTotalFrequencies = new int[abbreviationsCount + 16];
+            int[] abbrevLengths = cachedAbbrevLengths;
 
             if (fullRecalc)
             {
+                for (int i = 0; i < abbreviationsCount; i++)
+                {
+                    PatternData abbreviation = abbreviations[i];
+                    abbreviation.Length = abbreviation.Key.Length; // Init abbreviation length
+                    abbreviation.UpdateOccurrences(gameText, false);
+                    abbrevLengths[i] = abbreviation.Length;
+                }
+
+                cachedAbbrevListCount = abbreviationsCount;
                 Array.Clear(cachedTotalFrequencies, 0, abbreviationsCount);
                 cachedTotalLineBytes = 0;
                 dirtyLines.Clear();
@@ -2035,140 +2064,129 @@ namespace zabbrev
             if (stopwatches) sw2.Stop();
 #endif
 
-            // Iterate over each dirty string and pick optimal set of abbreviations from abbrevs for this string
-            ReadOnlySpan<int> linesToProcess = CollectionsMarshal.AsSpan(dirtyLines);
-            for (int lineIdx = 0; lineIdx < linesToProcess.Length; lineIdx++)
+            int dirtyCount = dirtyLines.Count;
+            if (dirtyCount >= PARALLEL_LINE_THRESHOLD && Environment.ProcessorCount > 1)
             {
 #if STOPWATCH
                 if (stopwatches) sw3.Start();
-                // Optimization info: ~42.7% of total time here
+                callMulti += 1;
+                // Optimization info: ~70.0% of total time here
 #endif
-                int line = linesToProcess[lineIdx];
-                GameText gameTextLine = gameText[line];
 
-                if (!gameTextLine.isDirty) continue; 
+                object mergeLock = new();
 
-                gameTextLine.isDirty = false; // Mark as clean after processing
-                if (saveSnapshots)
-                {
-                    gameTextLine.SaveSnapshot();
-                    snapshotLines.Add(line);
-                }
-                else
-                {
-                    gameTextLine.hasSnapshot = false;
-                }
+                // Multi-threaded approach for bigger updates (>= PARALLEL_LINE_THRESHOLD dirty lines) with thread overhead
+                // Iterate over each dirty string and pick optimal set of abbreviations from abbrevs for this string
+                Parallel.For(0, dirtyCount, () => GetThreadAccumulator(abbreviationsCount), (lineIdx, _, local) =>
+                    {
+                        int line = dirtyLines[lineIdx];
+                        GameText gameTextLine = gameText[line];
 
-                // Remove old contributions before recalculation
-                if (!fullRecalc)
-                {
-                    var oldActive = gameTextLine.activeAbbrevIndices;
-                    for (int i = 0; i < oldActive.Count; i++)
-                        cachedTotalFrequencies[oldActive[i]]--;
-                    cachedTotalLineBytes -= gameTextLine.latestTotalBytes;
-                }
+                        if (!gameTextLine.isDirty) return local;
+                        gameTextLine.isDirty = false;
 
-                int textLength = gameTextLine.textLength;   // Cache length
-                byte[] possibleCounts = gameTextLine.possibleCounts;
-                long[] possibleFlat = gameTextLine.possibleFlat;
-                int stride = gameTextLine.possibleStride;
+                        if (saveSnapshots)
+                        {
+                            gameTextLine.SaveSnapshot();
+                            local.Snapshots.Add(line);
+                        }
+                        else
+                        {
+                            gameTextLine.hasSnapshot = false;
+                        }
 
+                        if (!fullRecalc)
+                        {
+                            var oldActive = gameTextLine.activeAbbrevIndices;
+                            for (int i = 0; i < oldActive.Count; i++)
+                                local.FreqDeltas[oldActive[i]]--;
+                            local.ByteDelta -= gameTextLine.latestTotalBytes;
+                        }
+
+                        int newBytes = ProcessSingleLine(gameTextLine, abbrevLengths);
+                       
+                        var newActive = gameTextLine.activeAbbrevIndices;
+                        for (int i = 0; i < newActive.Count; i++)
+                            local.FreqDeltas[newActive[i]]++;
+                        local.ByteDelta += newBytes;
+
+                        return local;
+                    },
+                    local =>
+                    {
+                        lock (mergeLock)
+                        {
+                            for (int i = 0; i < abbreviationsCount; i++)
+                                cachedTotalFrequencies[i] += local.FreqDeltas[i];
+                            cachedTotalLineBytes += local.ByteDelta;
+                            if (saveSnapshots && local.Snapshots.Count > 0)
+                                snapshotLines.AddRange(local.Snapshots);
+                        }
+                    });
 #if STOPWATCH
                 if (stopwatches) sw3.Stop();
 #endif
+            }
+            else
+            {
 #if STOPWATCH
-                if (stopwatches) sw4.Start();
-                // Optimization info: ~36.8% of total time here
+                if (dirtyCount > 0)
+                {
+                    if (stopwatches) sw4.Start();
+                    callSingle += 1;
+                    // Optimization info: ~9.6% of total time here
+                }
 #endif
-
-                // Iterate reverse over this textline and apply the abbreviation for each position that is
-                // most effective (optimal parse).
-                int[] minimalCostFromHere = gameTextLine.minimalCostFromHere;   // Use local copies to hopefully avoid boundary check
-                int[] pickedAbbreviations = gameTextLine.pickedAbbreviations;
-                byte[] charCosts = gameTextLine.charCosts;
-
-                ref int costBaseRef = ref MemoryMarshal.GetArrayDataReference(minimalCostFromHere);
-                ref long flatBaseRef = ref MemoryMarshal.GetArrayDataReference(possibleFlat);
-                ref byte charCostRef = ref MemoryMarshal.GetArrayDataReference(charCosts);
-                ref byte countRef = ref MemoryMarshal.GetArrayDataReference(possibleCounts);
-                ref int pickedRef = ref MemoryMarshal.GetArrayDataReference(pickedAbbreviations);
-
-                for (int index = textLength - 1; index >= 0; index--)
+                // Single-threaded approach for small updates (< PARALLEL_LINE_THRESHOLD dirty lines) without thread overhead
+                // Iterate over each dirty string and pick optimal set of abbreviations from abbrevs for this string
+                ReadOnlySpan<int> linesToProcess = CollectionsMarshal.AsSpan(dirtyLines);
+                for (int lineIdx = 0; lineIdx < linesToProcess.Length; lineIdx++)
                 {
-                    int bestCost = Unsafe.Add(ref costBaseRef, index + 1) + Unsafe.Add(ref charCostRef, index);
-                    int bestAbbrevNo = -1;
-                    long bestTieBreaker = -1;
-                    int count = Unsafe.Add(ref countRef, index);
-                    if (count > 0)
+                    int line = linesToProcess[lineIdx];
+                    GameText gameTextLine = gameText[line];
+
+                    if (!gameTextLine.isDirty) continue;
+                    gameTextLine.isDirty = false;
+
+                    if (saveSnapshots)
                     {
-                        ref long slotPtr = ref Unsafe.Add(ref flatBaseRef, index * stride);
-                        for (int i = 0; i < count; i++)
-                        {
-                            long packed = Unsafe.Add(ref slotPtr, i);
-                            int length = (int)(packed & 0xFFFF);
-                            long tieBreaker = packed >> 16; // Contains: (ownCost << 16) | abbrevNo
-                            int costWithPattern = ABBREVIATION_REF_COST + Unsafe.Add(ref costBaseRef, index + length);
-
-                            // 1. If using the abbreviation saves z-chars, then use it
-                            // 2. If cost for using the z-char is equal to the use of the abbreviation, then use the z-char.
-                            // 3. If two abbreviations equals the same minimal cost, use the one that represents most
-                            //    z-chars (usually the longest).
-                            // 4. If the two abbreviations also have the same number of z-chars, use the one that's last defined.
-                            if ((costWithPattern < bestCost) || (bestAbbrevNo != -1 && costWithPattern == bestCost && tieBreaker >= bestTieBreaker))
-                            {
-                                bestAbbrevNo = (int)(tieBreaker & 0xFFFF);
-                                bestTieBreaker = tieBreaker;
-                                bestCost = costWithPattern;
-                            }
-                        }
+                        gameTextLine.SaveSnapshot();
+                        snapshotLines.Add(line);
                     }
-                    Unsafe.Add(ref costBaseRef, index) = bestCost;
-                    Unsafe.Add(ref pickedRef, index) = bestAbbrevNo;
-                }
-
-                var activeList = gameTextLine.activeAbbrevIndices;
-                activeList.Clear();
-                for (int index = 0; index < textLength; index++)
-                {
-                    int picked = pickedAbbreviations[index];
-                    if (picked > -1)
+                    else
                     {
-                        activeList.Add(picked);
-                        index += abbrevLengths[picked] - 1; // Skip to next slot after abbreviation
+                        gameTextLine.hasSnapshot = false;
                     }
-                }
 
-                // Aggregate rounding penalty for each textline.
-                // zchars are 5 bits and are stored in words (16 bits), 3 in each word. 
-                // Depending on rounding 0, 1 or 2 slots can be "wasted" here.
-                // Depending on version waste can also be up to 5 or 11 slots for high strings. Inline strings
-                // always have rounding of 3 inside routines (between routines the waste can be bigger because
-                // of padding but that is ignored here). 
-                int roundingNumber = gameTextLine.roundingNumber;
-                gameTextLine.latestRoundingCost = (roundingNumber - (minimalCostFromHere[0] % roundingNumber)) % roundingNumber;
-                gameTextLine.latestMinimalCost = minimalCostFromHere[0];
-                gameTextLine.latestTotalBytes = ((gameTextLine.latestMinimalCost + gameTextLine.latestRoundingCost) * 2) / 3;
+                    // Remove old contributions before recalculation
+                    if (!fullRecalc)
+                    {
+                        var oldActive = gameTextLine.activeAbbrevIndices;
+                        for (int i = 0; i < oldActive.Count; i++)
+                            cachedTotalFrequencies[oldActive[i]]--;
+                        cachedTotalLineBytes -= gameTextLine.latestTotalBytes;
+                    }
+
+                    int newBytes = ProcessSingleLine(gameTextLine, abbrevLengths);
+
+                    // Update frequencies for picked abbreviations. Iterate from front so only actally used
+                    // abbreviations gets updated.
+                    // Note that the pickedAbbreviations array now also contains overlapped (false) abbreviations.
+                    // These will be removed in the GameText.FinishedText method before printing string.  
+                    var activeList = gameTextLine.activeAbbrevIndices;
+                    for (int i = 0; i < activeList.Count; i++)
+                        cachedTotalFrequencies[activeList[i]]++;
+                    cachedTotalLineBytes += newBytes;
+                }
 #if STOPWATCH
-                if (stopwatches) sw4.Stop();
-#endif
+                if (dirtyCount > 0) if (stopwatches) sw4.Stop();
+#endif            
+            }
 
 #if STOPWATCH
                 if (stopwatches) sw5.Start();
-                // Optimization info: ~7.6% of total time here
+            // Optimization info: ~3.7% of total time here
 #endif
-
-                // Update frequencies for picked abbreviations. Iterate from front so only actally used
-                // abbreviations gets updated.
-                // Note that the pickedAbbreviations array now also contains overlapped (false) abbreviations.
-                // These will be removed in the GameText.FinishedText method before printing string.  
-                for (int i = 0; i < activeList.Count; i++)
-                    cachedTotalFrequencies[activeList[i]]++;
-                cachedTotalLineBytes += gameTextLine.latestTotalBytes;
-
-#if STOPWATCH
-                if (stopwatches) sw5.Stop();
-#endif
-            }
 
             dirtyLines.Clear();
 
@@ -2213,12 +2231,95 @@ namespace zabbrev
             }
 
 #if STOPWATCH
+            if (stopwatches) sw5.Stop();
+#endif
+#if STOPWATCH
             sw1.Stop();
 #endif
 
             // Return result
             return returnTotalBytes ? totalBytes + totalPadding : totalSavings;
         }
+
+        private static int ProcessSingleLine(GameText gameTextLine, int[] abbrevLengths)
+        {
+            // Iterate reverse over this textline and apply the abbreviation for each position that is
+            // most effective (optimal parse).
+            int textLength = gameTextLine.textLength;
+            byte[] possibleCounts = gameTextLine.possibleCounts;
+            long[] possibleFlat = gameTextLine.possibleFlat;
+            int stride = gameTextLine.possibleStride;
+            int[] minimalCostFromHere = gameTextLine.minimalCostFromHere;
+            int[] pickedAbbreviations = gameTextLine.pickedAbbreviations;
+            byte[] charCosts = gameTextLine.charCosts;
+
+            ref int costBaseRef = ref MemoryMarshal.GetArrayDataReference(minimalCostFromHere);
+            ref long flatBaseRef = ref MemoryMarshal.GetArrayDataReference(possibleFlat);
+            ref byte charCostRef = ref MemoryMarshal.GetArrayDataReference(charCosts);
+            ref byte countRef = ref MemoryMarshal.GetArrayDataReference(possibleCounts);
+            ref int pickedRef = ref MemoryMarshal.GetArrayDataReference(pickedAbbreviations);
+
+            for (int index = textLength - 1; index >= 0; index--)
+            {
+                int bestCost = Unsafe.Add(ref costBaseRef, index + 1) + Unsafe.Add(ref charCostRef, index);
+                int bestAbbrevNo = -1;
+                long bestTieBreaker = -1;
+                int count = Unsafe.Add(ref countRef, index);
+                if (count > 0)
+                {
+                    ref long slotPtr = ref Unsafe.Add(ref flatBaseRef, index * stride);
+                    for (int i = 0; i < count; i++)
+                    {
+                        long packed = Unsafe.Add(ref slotPtr, i);
+                        int length = (int)(packed & 0xFFFF);
+                        long tieBreaker = packed >> 16;
+                        int costWithPattern = ABBREVIATION_REF_COST + Unsafe.Add(ref costBaseRef, index + length);
+
+                        // 1. If using the abbreviation saves z-chars, then use it
+                        // 2. If cost for using the z-char is equal to the use of the abbreviation, then use the z-char.
+                        // 3. If two abbreviations equals the same minimal cost, use the one that represents most
+                        //    z-chars (usually the longest).
+                        // 4. If the two abbreviations also have the same number of z-chars, use the one that's last defined.
+                        int diff = costWithPattern - bestCost;
+                        if (diff < 0 || (diff == 0 && tieBreaker >= bestTieBreaker))
+                        {
+                            bestAbbrevNo = (int)(tieBreaker & 0xFFFF);
+                            bestTieBreaker = tieBreaker;
+                            bestCost = costWithPattern;
+                        }
+                    }
+                }
+                Unsafe.Add(ref costBaseRef, index) = bestCost;
+                Unsafe.Add(ref pickedRef, index) = bestAbbrevNo;
+            }
+
+            var activeList = gameTextLine.activeAbbrevIndices;
+            activeList.Clear();
+            ref int abbrevLenRef = ref MemoryMarshal.GetArrayDataReference(abbrevLengths);
+            for (int index = 0; index < textLength; index++)
+            {
+                int picked = Unsafe.Add(ref pickedRef, index);
+                if (picked > -1)
+                {
+                    activeList.Add(picked);
+                    index += Unsafe.Add(ref abbrevLenRef, picked) - 1;
+                }
+            }
+
+            // Aggregate rounding penalty for each textline.
+            // zchars are 5 bits and are stored in words (16 bits), 3 in each word. 
+            // Depending on rounding 0, 1 or 2 slots can be "wasted" here.
+            // Depending on version waste can also be up to 5 or 11 slots for high strings. Inline strings
+            // always have rounding of 3 inside routines (between routines the waste can be bigger because
+            // of padding but that is ignored here). 
+            int roundingNumber = gameTextLine.roundingNumber;
+            gameTextLine.latestRoundingCost = (roundingNumber - (minimalCostFromHere[0] % roundingNumber)) % roundingNumber;
+            gameTextLine.latestMinimalCost = minimalCostFromHere[0];
+            gameTextLine.latestTotalBytes = ((gameTextLine.latestMinimalCost + gameTextLine.latestRoundingCost) * 2) / 3;
+
+            return gameTextLine.latestTotalBytes;
+        }
+
 
         private static List<PatternData> AbbrevSort(List<PatternData> abbrevList, bool sortByFrequency)
         {
@@ -2468,6 +2569,19 @@ namespace zabbrev
 
         private static void ReplaceAbbrevInLines(List<GameText> gameText, int slotIndex, PatternData oldPattern, PatternData newPattern)
         {
+#if STOPWATCH
+            if (stopwatches)
+            {
+                sw6.Start();
+            }
+#endif
+            if (newPattern is not null)
+            {
+                newPattern.Length = newPattern.Key.Length;
+                if (cachedAbbrevLengths.Length > slotIndex)
+                    cachedAbbrevLengths[slotIndex] = newPattern.Length;
+            }
+
             int[] oldLines = oldPattern?.MatchedLines;
             if (oldLines is not null)
             {
@@ -2502,11 +2616,31 @@ namespace zabbrev
                     }
                 }
             }
+#if STOPWATCH
+            if (stopwatches)
+            {
+                sw6.Stop();
+            }
+#endif
         }
 
         private static void RollbackTest(List<GameText> gameText, int slotIndex, PatternData testedPattern, PatternData originalPattern)
         {
+#if STOPWATCH
+            if (stopwatches)
+            {
+                sw7.Start();
+            }
+#endif
+
             // Restore lineAbbrevIndices on lines without marking them as dirty
+            if (originalPattern is not null)
+            {
+                originalPattern.Length = originalPattern.Key.Length;
+                if (cachedAbbrevLengths.Length > slotIndex)
+                    cachedAbbrevLengths[slotIndex] = originalPattern.Length;
+            }
+
             int[] testedLines = testedPattern?.MatchedLines;
             if (testedLines is not null)
             {
@@ -2546,8 +2680,38 @@ namespace zabbrev
             }
             snapshotLines.Clear();
             dirtyLines.Clear();
+
+#if STOPWATCH
+            if (stopwatches)
+            {
+                sw7.Stop();
+            }
+#endif
         }
 
+        [ThreadStatic]
+        private static ThreadLocalAccumulator tlsAccumulator;
+
+        private static ThreadLocalAccumulator GetThreadAccumulator(int abbrevCount)
+        {
+            var acc = tlsAccumulator;
+            if (acc is null || acc.FreqDeltas.Length < abbrevCount)
+            {
+                acc = new ThreadLocalAccumulator(abbrevCount + 16);
+                tlsAccumulator = acc;
+            }
+            Array.Clear(acc.FreqDeltas, 0, abbrevCount);
+            acc.ByteDelta = 0;
+            acc.Snapshots.Clear();
+            return acc;
+        }
+
+        private sealed class ThreadLocalAccumulator(int abbrevCount)
+        {
+            public readonly int[] FreqDeltas = new int[abbrevCount];
+            public int ByteDelta = 0;
+            public readonly List<int> Snapshots = new(64);
+        }
     }
 
 
