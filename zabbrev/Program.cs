@@ -64,7 +64,8 @@ using System.Threading.Tasks;
 //                   Cache total frequencies and total line bytes to avoid recalculation
 //                   Save snapshot of line's activeAbbrevIndices to avoid recalculation
 //                   Multi-threading for RescoreOptimalParse
-//                 Added new step between x2 and x3, so now there are 5 compression levels (x0-x4)
+//                 Added new step between x2 and x3, old x3 = new x4
+//                 Added new step x5 that does Iterated Local Search (ILS)
 //                 Save candidates between passes to avoid getting worse result in later passes
 //                 Ensure deterministic tie-breaking when picking and sorting abbreviations
 //                 Bug: Crash on very small files (The Dragon and the Troll)
@@ -120,7 +121,10 @@ namespace zabbrev
         private static int[] cachedAbbrevLengths = [];
         public const int WEAKEST_SLOTS_DEFAULT = 12;
         private static int weakestSlotsToTest = WEAKEST_SLOTS_DEFAULT;
-
+        public const int ILS_RESTARTS_DEFAULT = 5;
+        public const int ILS_PERTURB_BASE_DEFAULT = 4;
+        private static int ilsRestarts = ILS_RESTARTS_DEFAULT;
+        private static int ilsPerturbBase = ILS_PERTURB_BASE_DEFAULT;
 #if STOPWATCH
         private static bool stopwatches = false;
         private static int callCount = 0;
@@ -313,6 +317,8 @@ namespace zabbrev
                         Console.Error.WriteLine("                    x2 and testing n2 (default n1 = 10 000, n2 = 1 000) candidates against the w (default w = 12) weakest abbreviations.");
                         Console.Error.WriteLine(" -x4 [n1] [n2] [w]  Compression level 4, maximum.");
                         Console.Error.WriteLine("                    x3 (using w, default w = 12) and testing n2 (default n1 = 10 000, n2 = 1 000) candidates against all possible replacements.");
+                        Console.Error.WriteLine(" -x5 [n1] [n2] [w]  Compression level 5, ultra (Iterated Local Search).");
+                        Console.Error.WriteLine("     [r] [k]        x4 followed by r (default r = 5) perturbation restarts starting at k (default k = 4) weakest slots.");
                         Console.Error.WriteLine(" path-to-game       Use this path. If omitted the current path is used.");
                         return;
                     case "-i":
@@ -369,6 +375,19 @@ namespace zabbrev
                         if (numberOfPasses < 1) numberOfPasses = NUMBER_OF_PASSES_DEFAULT;
                         if (numberOfPasses < numberOfDeepPasses) numberOfPasses = numberOfDeepPasses;
                         if (weakestSlotsToTest < 1) weakestSlotsToTest = WEAKEST_SLOTS_DEFAULT;
+                        break;
+                    case "-x5":
+                        compressionLevel = 5;
+                        if (i < args.Length - 1 && int.TryParse(args[i + 1], out numberOfPasses)) i += 1; else numberOfPasses = NUMBER_OF_PASSES_DEFAULT;
+                        if (i < args.Length - 1 && int.TryParse(args[i + 1], out numberOfDeepPasses)) i += 1; else numberOfDeepPasses = NUMBER_OF_DEEP_PASSES_DEFAULT;
+                        if (i < args.Length - 1 && int.TryParse(args[i + 1], out weakestSlotsToTest)) i += 1; else weakestSlotsToTest = WEAKEST_SLOTS_DEFAULT;
+                        if (i < args.Length - 1 && int.TryParse(args[i + 1], out ilsRestarts)) i += 1; else ilsRestarts = ILS_RESTARTS_DEFAULT;
+                        if (i < args.Length - 1 && int.TryParse(args[i + 1], out ilsPerturbBase)) i += 1; else ilsPerturbBase = ILS_PERTURB_BASE_DEFAULT;
+                        if (numberOfPasses < 1) numberOfPasses = NUMBER_OF_PASSES_DEFAULT;
+                        if (numberOfPasses < numberOfDeepPasses) numberOfPasses = numberOfDeepPasses;
+                        if (weakestSlotsToTest < 1) weakestSlotsToTest = WEAKEST_SLOTS_DEFAULT;
+                        if (ilsRestarts < 1) ilsRestarts = ILS_RESTARTS_DEFAULT;
+                        if (ilsPerturbBase < 1) ilsPerturbBase = ILS_PERTURB_BASE_DEFAULT;
                         break;
                     case "--infodump":
                         infodumpFilename = args[i + 1];
@@ -500,6 +519,7 @@ namespace zabbrev
                 if (compressionLevel == 2) Console.Error.WriteLine("Compression level            : normal (n = {0:##,#})", numberOfPasses);
                 if (compressionLevel == 3) Console.Error.WriteLine("Compression level            : high (n1 = {0:##,#}, n2 = {1:##,#}, w = {2:##,#})", numberOfPasses, numberOfDeepPasses, weakestSlotsToTest);
                 if (compressionLevel == 4) Console.Error.WriteLine("Compression level            : maximum (n1 = {0:##,#}, n2 = {1:##,#}, w = {2:##,#})", numberOfPasses, numberOfDeepPasses, weakestSlotsToTest);
+                if (compressionLevel == 5) Console.Error.WriteLine("Compression level            : ultra (n1 = {0:##,#}, n2 = {1:##,#}, w = {2:##,#}, r = {3:##,#}, k = {4:##,#})", numberOfPasses, numberOfDeepPasses, weakestSlotsToTest, ilsRestarts, ilsPerturbBase);
                 Console.Error.WriteLine();
 
                 // Error checking
@@ -1229,7 +1249,7 @@ namespace zabbrev
                 }
 
                 //**********************************************************************************************************************
-                //***** Step 6: x2-4. Try potential abbreviations to see if they save bytes by minimizing the space lost           *****
+                //***** Step 6: x2-5. Try potential abbreviations to see if they save bytes by minimizing the space lost           *****
                 //*****         to padding.                                                                                        *****
                 //**********************************************************************************************************************
 
@@ -1241,6 +1261,7 @@ namespace zabbrev
                     // Save the best ever state directly after Step 5
                     int bestEverBytes = latestTotalBytes;
                     List<PatternData> bestEverList = CloneCandidateList(bestCandidateList);
+                    List<PatternData> runnerupPool = [];
 
                     if (compressionLevel > 1)
                     {
@@ -1264,7 +1285,7 @@ namespace zabbrev
                         maxAbbreviationLength += 2;
 
                         // extract the top numberOfPasses candidates to a pool so multiple phases can build upon each other
-                        List<PatternData> runnerupPool = new(numberOfPasses);
+                        runnerupPool = new(numberOfPasses);
                         while (runnerupPool.Count < numberOfPasses && maxHeap.Count > 0)
                         {
                             PatternData candidate = maxHeap.Dequeue();
@@ -1451,6 +1472,16 @@ namespace zabbrev
                         {
                             bestEverBytes = previousTotalBytes;
                             bestEverList = CloneCandidateList(bestCandidateList);
+                        }
+
+                        if (compressionLevel >= 5)
+                        {
+                            bestEverBytes = RunIteratedLocalSearch(
+                                gameTextList, bestCandidateList, runnerupPool, bestEverList, bestEverBytes,
+                                zVersion, numberOfDeepPasses, weakestSlotsToTest, ilsRestarts, ilsPerturbBase,
+                                patternDictionary, gameFilename, inform6StyleText, printDebug);
+
+                            previousTotalBytes = bestEverBytes;
                         }
 
                         latestTotalBytes = previousTotalBytes;
@@ -2648,6 +2679,159 @@ namespace zabbrev
                 RollbackTest(gameTextList, index, newCandidate, oldCandidate);
                 return previousTotalBytes;
             }
+        }
+
+        private static int RunIteratedLocalSearch(
+            List<GameText> gameTextList,
+            List<PatternData> bestCandidateList,
+            List<PatternData> runnerupPool,
+            List<PatternData> bestEverList,
+            int bestEverBytes,
+            int zVersion,
+            int deepPasses,
+            int weakSlots,
+            int restarts,
+            int perturbBase,
+            Dictionary<string, PatternData> patternDictionary,
+            string gameFilename,
+            bool inform6StyleText,
+            bool printDebug)
+        {
+            Stopwatch swIls = Stopwatch.StartNew();
+            Process proc = Process.GetCurrentProcess();
+            Console.Error.WriteLine();
+            Console.Error.Write("Iterated local search...".PadRight(40));
+            if (printDebug)
+            {
+                Console.Error.WriteLine();
+                Console.Error.WriteLine();
+            }
+
+            int poolOffset = 0;
+            int deepLimit = Math.Min(deepPasses, runnerupPool.Count);
+
+            for (int r = 0; r < restarts; r++)
+            {
+                // 1. Start from the best solution found so far
+                RestoreBestCandidateList(gameTextList, bestCandidateList, bestEverList, zVersion);
+                int currentBytes = bestEverBytes;
+
+                // 2. Perturbation: deterministically replace the K weakest abbreviations (4, 6, 8...) with fresh pool candidates
+                int perturbCount = Math.Min(perturbBase + (r * 2), bestCandidateList.Count / 3);
+                if (printDebug)
+                    Console.Error.WriteLine($"ILS restart {r + 1}/{restarts}: perturbing {perturbCount} weakest abbreviations...");
+                int[] sortedIndices = new int[bestCandidateList.Count];
+                for (int idx = 0; idx < sortedIndices.Length; idx++) sortedIndices[idx] = idx;
+                Array.Sort(sortedIndices, (a, b) =>
+                {
+                    int cmp = bestCandidateList[a].Savings.CompareTo(bestCandidateList[b].Savings);
+                    return cmp != 0 ? cmp : a.CompareTo(b);
+                });
+
+                int replacedInPerturb = 0;
+                for (int k = 0; k < perturbCount && poolOffset < runnerupPool.Count; k++)
+                {
+                    int slotToReplace = sortedIndices[k];
+                    while (poolOffset < runnerupPool.Count)
+                    {
+                        PatternData fresh = runnerupPool[poolOffset++];
+                        if (!bestCandidateList.Any(x => x.Key == fresh.Key))
+                        {
+                            fresh.UpdateOccurrences(gameTextList, false);
+                            bestCandidateList[slotToReplace] = fresh.Clone();
+                            replacedInPerturb++;
+                            break;
+                        }
+                    }
+                }
+
+                if (replacedInPerturb == 0) break;
+
+                // Resync caches after perturbation
+                cachedAbbrevListCount = -1;
+                currentBytes = RescoreOptimalParse(gameTextList, bestCandidateList, true, zVersion);
+
+                // 3. Local search Phase A: targeted replacement against weakest slots
+                for (int p = 0; p < deepLimit; p++)
+                {
+                    PatternData runnerup = runnerupPool[p];
+                    if (bestCandidateList.Any(x => x.Key == runnerup.Key)) continue;
+
+                    currentBytes = TryReplaceWithRunnerup(gameTextList, bestCandidateList, runnerup, currentBytes, zVersion, p + 1, weakSlots, printDebug);
+                }
+
+                // 4. Local search Phase B: 2 passes of Step 7 space/edge trimming
+                for (int iterations = 1; iterations <= 2; iterations++)
+                {
+                    int listCount = bestCandidateList.Count;
+                    string passPrefix = $"ILS {r + 1} Pass {iterations}: ";
+
+                    for (int i = 0; i < listCount; i++)
+                    {
+                        string key = bestCandidateList[i].Key;
+                        string candidateKey = (key.StartsWith(SPACE_REPLACEMENT) && key.Length > 1) ? key[1..] : SPACE_REPLACEMENT + key;
+                        currentBytes = TryModifyAbbreviation(gameTextList, bestCandidateList, i, candidateKey, currentBytes, zVersion, patternDictionary, printDebug, passPrefix);
+                    }
+                    for (int i = 0; i < listCount; i++)
+                    {
+                        string key = bestCandidateList[i].Key;
+                        string candidateKey = (key.EndsWith(SPACE_REPLACEMENT) && key.Length > 1) ? key[..^1] : key + SPACE_REPLACEMENT;
+                        currentBytes = TryModifyAbbreviation(gameTextList, bestCandidateList, i, candidateKey, currentBytes, zVersion, patternDictionary, printDebug, passPrefix);
+                    }
+                    for (int i = 0; i < listCount; i++)
+                    {
+                        if (bestCandidateList[i].Key.Length > 1)
+                            currentBytes = TryModifyAbbreviation(gameTextList, bestCandidateList, i, bestCandidateList[i].Key[1..], currentBytes, zVersion, patternDictionary, printDebug);
+                        if (bestCandidateList[i].Key.Length > 1)
+                            currentBytes = TryModifyAbbreviation(gameTextList, bestCandidateList, i, bestCandidateList[i].Key[..^1], currentBytes, zVersion, patternDictionary, printDebug);
+                    }
+                    for (int i = 0; i < listCount; i++)
+                    {
+                        if (bestCandidateList[i].Key.Length > 2)
+                            currentBytes = TryModifyAbbreviation(gameTextList, bestCandidateList, i, bestCandidateList[i].Key[2..], currentBytes, zVersion, patternDictionary, printDebug);
+                        if (bestCandidateList[i].Key.Length > 2)
+                            currentBytes = TryModifyAbbreviation(gameTextList, bestCandidateList, i, bestCandidateList[i].Key[..^2], currentBytes, zVersion, patternDictionary, printDebug);
+                    }
+                }
+
+                // 5. Keep if strictly better than bestEverBytes
+                if (currentBytes < bestEverBytes)
+                {
+                    int savedInRestart = bestEverBytes - currentBytes;
+                    bestEverBytes = currentBytes;
+                    bestEverList.Clear();
+                    for (int i = 0; i < bestCandidateList.Count; i++)
+                        bestEverList.Add(bestCandidateList[i].Clone());
+
+                    if (printDebug)
+                        Console.Error.WriteLine($"ILS restart {r + 1}/{restarts}: new best = {bestEverBytes:##,#} bytes (saved {savedInRestart} bytes)");
+                }
+            }
+
+            // Restore overall best solution
+            RestoreBestCandidateList(gameTextList, bestCandidateList, bestEverList, zVersion);
+            int finalSavings = RescoreOptimalParse(gameTextList, bestCandidateList, false, zVersion);
+
+            swIls.Stop();
+            proc.Refresh();
+            if (printDebug)
+            {
+                Console.Error.WriteLine();
+                Console.Error.Write(new string(' ', 40));
+            }
+            Console.Error.WriteLine("{0,7:0.000} {1,8:0.00}  Total saving {2:##,#} z-chars, text size = {3:##,#} bytes", swIls.ElapsedMilliseconds / 1000.0, proc.PrivateMemorySize64 / (1024 * 1024), finalSavings, bestEverBytes);
+
+            if (printDebug)
+            {
+                Console.Error.WriteLine();
+                if (inform6StyleText)
+                    PrintAbbreviationsI6(AbbrevSort(bestCandidateList, false), true);
+                else
+                    PrintAbbreviations(AbbrevSort(bestCandidateList, false), gameFilename, true);
+                if (customAlphabet) Console.Error.WriteLine();
+            }
+
+            return bestEverBytes;
         }
 
         private static long PackAbbrev(int slotIndex, PatternData pattern)
