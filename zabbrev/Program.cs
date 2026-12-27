@@ -56,7 +56,13 @@ using System.Threading.Tasks;
 //                 ZAbbrevMaker --> ZAbbrev
 //                 Replace StringBuilder objects with AsSpan()
 //                 zabbrev without argas and no files to process equals -h
-// 0.12 2026-xx-xx Ignore empty lines in input
+// 0.12 2026-12-27 Visual Studio 2026, NET10
+//                 Ignore empty lines in input
+//                 Refactoring and optimizations
+//                 Bug: Crash on very small files (The Dragon and the Troll)
+//                 Bug: -a crashes when not enough characters for a full alphabet
+//                 Warn if gametext.txt is not done with $TRANSCRIPT_FORMAT=1
+// 0.13 2026-xx-xx Visual Studio 2026, NET11
 //                 Refactoring and optimizations
 //                   Minimize Heap-allocation in RescoreOptimalParse
 //                   Use Span<T> and MemoryMarshal.GetArrayDataReference to avoid boundary checks
@@ -69,8 +75,6 @@ using System.Threading.Tasks;
 //                 Save candidates between passes to avoid getting worse result in later passes
 //                 Calculate each stage completely (with trimming) so that always  x5 >= x4 >= x3 >= x2 >= x1 >= x0 
 //                 Ensure deterministic tie-breaking when picking and sorting abbreviations
-//                 Bug: Crash on very small files (The Dragon and the Troll)
-//                 Visual Studio 2026, NET11
 
 namespace zabbrev
 {
@@ -264,7 +268,7 @@ namespace zabbrev
                     case "-h":
                     case "--help":
                     case "\\?":
-                        Console.Error.WriteLine("ZAbbrev 0.12 ({0}) by Henrik Åsman, (c) 2021-2026",buildTimestamp);
+                        Console.Error.WriteLine("ZAbbrev 0.13 ({0}) by Henrik Åsman, (c) 2021-2026",buildTimestamp);
                         Console.Error.WriteLine("Usage: zabbrev [switches] [path-to-game]");
                         Console.Error.WriteLine("Highly optimized abbreviations computed efficiently");
                         Console.Error.WriteLine();
@@ -498,7 +502,7 @@ namespace zabbrev
                 Stopwatch swPart = Stopwatch.StartNew();
                 Process proc = Process.GetCurrentProcess();
 
-                Console.Error.WriteLine("ZAbbrev 0.12 ({0}) by Henrik Åsman, (c) 2021-2026", buildTimestamp);
+                Console.Error.WriteLine("ZAbbrev 0.13 ({0}) by Henrik Åsman, (c) 2021-2026", buildTimestamp);
                 Console.Error.WriteLine("Highly optimized abbreviations computed efficiently");
 
                 // Read file(s) inte one large text string and replace space, quote and LF.
