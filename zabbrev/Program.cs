@@ -67,6 +67,7 @@ using System.Threading.Tasks;
 //                 Added new step between x2 and x3, old x3 = new x4
 //                 Added new step x5 that does Iterated Local Search (ILS)
 //                 Save candidates between passes to avoid getting worse result in later passes
+//                 Calculate each stage completely (with trimming) so that always  x5 >= x4 >= x3 >= x2 >= x1 >= x0 
 //                 Ensure deterministic tie-breaking when picking and sorting abbreviations
 //                 Bug: Crash on very small files (The Dragon and the Troll)
 //                 Visual Studio 2026, NET11
@@ -1266,7 +1267,7 @@ namespace zabbrev
                     Console.Error.Write("Trimming spaces and edges...".PadRight(40));
                     if (printDebug) { Console.Error.WriteLine(); Console.Error.WriteLine(); Console.Error.WriteLine("Trimming:"); }
 
-                    previousTotalBytes = TrimSpacesAndEdges(gameTextList, bestCandidateList, bestEverBytes, zVersion, patternDictionary, printDebug, totalSavings, "", gameFilename);
+                    previousTotalBytes = TrimSpacesAndEdges(gameTextList, bestCandidateList, zVersion, patternDictionary, printDebug, "");
                     if (previousTotalBytes < bestEverBytes)
                     {
                         bestEverBytes = previousTotalBytes;
@@ -1365,7 +1366,7 @@ namespace zabbrev
                         continueTotalBytes = previousTotalBytes;
 
                         // Redo step 6 (trimming spaces and edges)
-                        previousTotalBytes = TrimSpacesAndEdges(gameTextList, bestCandidateList, -1, zVersion, patternDictionary, printDebug, -1, "", gameFilename);
+                        previousTotalBytes = TrimSpacesAndEdges(gameTextList, bestCandidateList, zVersion, patternDictionary, printDebug, "");
                         if (previousTotalBytes < bestEverBytes)
                         {
                             bestEverBytes = previousTotalBytes;
@@ -1420,7 +1421,7 @@ namespace zabbrev
                             continueTotalBytes = previousTotalBytes;
 
                             // Redo step 6 (trimming spaces and edges)
-                            previousTotalBytes = TrimSpacesAndEdges(gameTextList, bestCandidateList, -1, zVersion, patternDictionary, printDebug, -1, "", gameFilename);
+                            previousTotalBytes = TrimSpacesAndEdges(gameTextList, bestCandidateList, zVersion, patternDictionary, printDebug, "");
                             if (previousTotalBytes < bestEverBytes)
                             {
                                 bestEverBytes = previousTotalBytes;
@@ -1472,7 +1473,7 @@ namespace zabbrev
                             }
 
                             // Redo step 6 (trimming spaces and edges)
-                            previousTotalBytes = TrimSpacesAndEdges(gameTextList, bestCandidateList, -1, zVersion, patternDictionary, printDebug, -1, "", gameFilename);
+                            previousTotalBytes = TrimSpacesAndEdges(gameTextList, bestCandidateList, zVersion, patternDictionary, printDebug, "");
                             if (previousTotalBytes < bestEverBytes)
                             {
                                 bestEverBytes = previousTotalBytes;
@@ -1524,10 +1525,9 @@ namespace zabbrev
                         Console.Error.Write("Iterated local search...".PadRight(40));
                         if (printDebug) { Console.Error.WriteLine(); Console.Error.WriteLine(); }
 
-                            bestEverBytes = RunIteratedLocalSearch(
-                            gameTextList, bestCandidateList, runnerupPool, bestEverList, bestEverBytes,
-                            zVersion, numberOfDeepPasses, weakestSlotsToTest, ilsRestarts, ilsPerturbBase,
-                            patternDictionary, printDebug, totalSavings, gameFilename);
+                            bestEverBytes = RunIteratedLocalSearch(gameTextList, bestCandidateList, runnerupPool, bestEverList, 
+                                                                   bestEverBytes, zVersion, numberOfDeepPasses, weakestSlotsToTest, 
+                                                                   ilsRestarts, ilsPerturbBase, patternDictionary, printDebug);
 
                         previousTotalBytes = bestEverBytes;
                         latestTotalBytes = previousTotalBytes;
@@ -1556,7 +1556,6 @@ namespace zabbrev
                                 PrintAbbreviations(AbbrevSort(bestCandidateList, false), gameFilename, true);
                             if (customAlphabet) Console.Error.WriteLine();
                         }
-
                     }
 
                 }
@@ -1617,6 +1616,8 @@ namespace zabbrev
 
                 int totalBytes = 0;
                 int totalWasted = 0;
+                int totalBytesOriginalText = 0;
+                int totalWastedOriginalText = 0;
 
                 if (!onlyRefactor)
                 {
@@ -1630,37 +1631,49 @@ namespace zabbrev
                     {
                         int[] wasted = new int[12];
                         int[] bytes = new int[12];
+                        int[] bytesOriginalText = new int[12];
+                        int[] wastedOriginalText = new int[12];
                         foreach (GameText line in gameTextList)
                         {
+                            int costOriginalText = ZstringCost(line.text);
+                            int roundingCostOriginalText = (line.roundingNumber - (costOriginalText % line.roundingNumber)) % line.roundingNumber;
                             if (pass == 0 && line.packedAddress)
                             {
                                 wasted[line.latestRoundingCost] += 1;
                                 bytes[line.latestRoundingCost] += line.latestTotalBytes;
+                                wastedOriginalText[roundingCostOriginalText] += 1;
+                                bytesOriginalText[roundingCostOriginalText] += (roundingCostOriginalText + costOriginalText) * 2 / 3;
                             }
                             if (pass == 1 && !line.packedAddress)
                             {
                                 wasted[line.latestRoundingCost] += 1;
                                 bytes[line.latestRoundingCost] += line.latestTotalBytes;
+                                wastedOriginalText[roundingCostOriginalText] += 1;
+                                bytesOriginalText[roundingCostOriginalText] += (roundingCostOriginalText + costOriginalText) * 2 / 3;
                             }
                         }
                         if (pass == 0)
-                            Console.Error.WriteLine("High memory strings ({0:##,#} strings):", wasted.Sum());
+                            Console.Error.WriteLine("High memory strings ({0:##,#} strings):                                       Strings without abbrevations", wasted.Sum());
                         if (pass == 1)
                             Console.Error.WriteLine("Dynamic and static memory strings ({0:##,#} strings):", wasted.Sum());
                         int totalBytesPass = 0;
+                        int totalBytesOriginalTextPass = 0;
                         for (var i = 11; i >= 0; i--)
                         {
                             totalBytes += bytes[i];
                             totalBytesPass += bytes[i];
                             totalWasted += wasted[i] * i;
+                            totalWastedOriginalText += wastedOriginalText[i] * i;
+                            totalBytesOriginalText += bytesOriginalText[i];
+                            totalBytesOriginalTextPass += bytesOriginalText[i];
                             if (wasted[i] > 0)
-                                Console.Error.WriteLine("{0,6:##,#} strings with {1,2} empty z-chars, total = {2,8:##,0}, {3,7:##,0} bytes", wasted[i], i, wasted[i] * i, bytes[i]);
+                                Console.Error.WriteLine("{0,6:##,#} strings with {1,2} empty z-chars, total = {2,8:##,0}, {3,7:##,0} bytes;{4,6:##,#}{5,8:##,0} {6,7:##,0} bytes", wasted[i], i, wasted[i] * i, bytes[i], wastedOriginalText[i], wastedOriginalText[i] * i, bytesOriginalText[i]);
                         }
-                        Console.Error.WriteLine("                                                        -------");
-                        Console.Error.WriteLine("                                                        {0,7:##,0} bytes", totalBytesPass);
+                        Console.Error.WriteLine("                                                        -------                      -------");
+                        Console.Error.WriteLine("                                                        {0,7:##,0} bytes;               {1,7:##,0} bytes", totalBytesPass, totalBytesOriginalTextPass);
                     }
-                    Console.Error.WriteLine("                                                ===============");
-                    Console.Error.WriteLine("Total:                                       {0,9:##,#}, {1,7:##,0} bytes", totalWasted, totalBytes);
+                    Console.Error.WriteLine("                                                ===============              ===============");
+                    Console.Error.WriteLine("Total:                                       {0,9:##,#}, {1,7:##,0} bytes      {2,9:##,#},{3,7:##,0} bytes", totalWasted, totalBytes, totalWastedOriginalText, totalBytesOriginalText);
                     Console.Error.WriteLine();
                     Console.Error.WriteLine("Storage size for the {0,2} abbreviations:                  {1,7:##,0} bytes", NumberOfAbbrevs, totalBytesAbbrevs);
                     Console.Error.WriteLine("Storage size for the strings:                         + {0,7:##,0} bytes", totalBytes);
@@ -1708,6 +1721,7 @@ namespace zabbrev
                         while (maxHeapRefactor.Count > 0)
                         {
                             PatternData text = maxHeapRefactor.Dequeue();
+                                
                             text.UpdateOccurrences(gameTextList, false);
                             int positionInside = 0; // Bit 0=undefined, 1=Equal, 2=starting, 4=ending, 8=inside, 16=includes obj desc
                             for (int i = 0; i < gameTextList.Count; i++)
@@ -2737,8 +2751,7 @@ namespace zabbrev
 
         private static int RunIteratedLocalSearch(List<GameText> gameTextList, List<PatternData> bestCandidateList, List<PatternData> runnerupPool,
                                                   List<PatternData> bestEverList, int bestEverBytes, int zVersion, int deepPasses, int weakSlots,
-                                                  int restarts, int perturbBase, Dictionary<string, PatternData> patternDictionary, bool printDebug,
-                                                  int totalSavings, string gameFilename = "")
+                                                  int restarts, int perturbBase, Dictionary<string, PatternData> patternDictionary, bool printDebug)
         {
             int poolOffset = 0;
             int deepLimit = Math.Min(deepPasses, runnerupPool.Count);
@@ -2806,7 +2819,7 @@ namespace zabbrev
                 }
 
                 // 4. Local search Phase B: 2 passes of space/edge trimming
-                currentBytes = TrimSpacesAndEdges(gameTextList, bestCandidateList, -1, zVersion, patternDictionary, printDebug, -1, $"ILS {r + 1} ", gameFilename);
+                currentBytes = TrimSpacesAndEdges(gameTextList, bestCandidateList, zVersion, patternDictionary, printDebug, $"ILS {r + 1} ");
 
                 // 5. Keep if strictly better than bestEverBytes
                 if (currentBytes < bestEverBytes)
@@ -2820,7 +2833,7 @@ namespace zabbrev
                     if (printDebug) 
                     {
                         Console.Error.WriteLine();
-                        Console.Error.WriteLine($"ILS restart {r + 1}/{restarts}: new best local optimum = {bestEverBytes:##,#} bytes (saved {savedInRestart} bytes)");
+                        Console.Error.WriteLine($"ILS restart {r + 1}/{restarts}: new best local optima = {bestEverBytes:##,#} bytes (saved {savedInRestart} bytes)");
                     }
                 }
                 else 
@@ -2828,7 +2841,7 @@ namespace zabbrev
                     if (printDebug)
                     {
                         Console.Error.WriteLine();
-                        Console.Error.WriteLine($"ILS restart {r + 1}/{restarts}: discarded local optimum = {currentBytes:##,#} bytes");
+                        Console.Error.WriteLine($"ILS restart {r + 1}/{restarts}: discarded local optima = {currentBytes:##,#} bytes");
                     }
                 }
             }
@@ -2839,12 +2852,10 @@ namespace zabbrev
             return bestEverBytes;
         }
 
-        private static int TrimSpacesAndEdges(List<GameText> gameTextList, List<PatternData> bestCandidateList, int bestEverTotalBytes,
-                                              int zVersion, Dictionary<string, PatternData> patternDictionary, bool printDebug, 
-                                              int bestEverTotalSavings, string phasePrefix = "", string gameFilename ="")
+        private static int TrimSpacesAndEdges(List<GameText> gameTextList, List<PatternData> bestCandidateList, int zVersion, 
+                                              Dictionary<string, PatternData> patternDictionary, bool printDebug, string phasePrefix = "")
         {
             int previousTotalBytes = RescoreOptimalParse(gameTextList, bestCandidateList, true, zVersion);
-            int startingTotalBytes = previousTotalBytes;
 
             for (int iterations = 1; iterations <= 2; iterations++)
             {
