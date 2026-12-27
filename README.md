@@ -11,12 +11,23 @@ Typical workflow for Inform6 (be sure that your gamefile includes the file abbre
     inform6 -r $TRANSCRIPT_FORMAT=1 <game-path>\<game>.inf
     zabbrev.exe -i > abbrevs.h
     inform6 -e $MAX_ABBREVS=96 <game-path>\<game>.inf
-    
+
 Precompiled binaries are at: https://drive.google.com/drive/folders/1At6RU4wei5qwoF3dchVMZuW2MsT2IPhI
+
+Compiler directives for different platforms:
+```
+dotnet publish -c Release -r win-x64 -p:PublishAot=true -p:OptimizationPreference=Speed -p:StripSymbols=true
+dotnet publish -c Release -r win-x86 -p:PublishAot=true -p:OptimizationPreference=Speed -p:StripSymbols=true
+dotnet publish -c Release -r win-arm64 --self-contained true -p:PublishSingleFile=true -p:PublishTrimmed=true
+dotnet publish -c Release -r osx-x64 --self-contained true -p:PublishSingleFile=true -p:PublishTrimmed=true
+dotnet publish -c Release -r osx-arm64 --self-contained true -p:PublishSingleFile=true -p:PublishTrimmed=true
+dotnet publish -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -p:PublishTrimmed=true
+dotnet publish -c Release -r linux-arm64 --self-contained true -p:PublishSingleFile=true -p:PublishTrimmed=true
+```
 
 ## Instructions
 ```
-    ZAbbrev 0.12 (20th May 2026, in development) by Henrik Åsman, (c) 2021-2026
+    ZAbbrev 0.12 (27th December 2026) by Henrik Åsman, (c) 2021-2026
     Usage: zabbrev [switches] [path-to-game]
     Highly optimized abbreviations computed efficiently
 
@@ -69,7 +80,7 @@ Precompiled binaries are at: https://drive.google.com/drive/folders/1At6RU4wei5q
 
 
     Changelog:
-        0.12 2026-xx-xx Visual Studio 2026, NET10
+        0.12 2026-12-27 Visual Studio 2026, NET10
                         Ignore empty lines in input
                         Refactoring and optimizations
                         Bug: Crash on very small files (The Dragon and the Troll)
