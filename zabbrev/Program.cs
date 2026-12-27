@@ -1,4 +1,4 @@
-﻿//MIT License
+//MIT License
 
 //Copyright (c) 2021-2026 Henrik Åsman
 
@@ -21,7 +21,7 @@
 //SOFTWARE.
 
 //#define STOPWATCH         // Define this if you want the --stopwatches option
-#define _IN_DEVELOPMENT   // Undefine this before release
+//#define _IN_DEVELOPMENT   // Undefine this before release
 
 using System;
 using System.Collections.Generic;
@@ -62,7 +62,7 @@ using System.Threading;
 //                 ZAbbrevMaker --> ZAbbrev
 //                 Replace StringBuilder objects with AsSpan()
 //                 zabbrev without argas and no files to process equals -h
-// 0.12 2026-xx-xx Ignore empty lines in input
+// 0.12 2026-12-27 Ignore empty lines in input
 //                 Refactoring and optimizations
 //                 Bug: Crash on very small files (The Dragon and the Troll)
 //                 Visual Studio 2026, NET10
